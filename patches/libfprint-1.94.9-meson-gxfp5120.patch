@@ -1,0 +1,35 @@
+diff -ruN a/libfprint/meson.build b/libfprint/meson.build
+--- a/libfprint/meson.build	2026-11-28 22:47:05.636134282 +0800
++++ b/libfprint/meson.build	2026-11-28 22:47:05.645609399 +0800
+@@ -153,6 +153,12 @@
+         [ 'drivers/realtek/realtek.c' ],
+     'focaltech_moc' :
+         [ 'drivers/focaltech_moc/focaltech_moc.c' ],
++    'gxfp5120' :
++        [ 'drivers/gxfp5120/gxfp5120.c',
++          'drivers/gxfp5120/g5120_transport.c',
++          'drivers/gxfp5120/native.c',
++          'drivers/gxfp5120/g5120_image.c',
++          'drivers/gxfp5120/g5120_match.c' ],
+ }
+ 
+ helper_sources = {
+diff -ruN a/meson.build b/meson.build
+--- a/meson.build	2026-11-28 22:47:05.636064228 +0800
++++ b/meson.build	2026-11-28 22:47:05.644240913 +0800
+@@ -148,6 +148,7 @@
+ 
+ spi_drivers = [
+     'elanspi',
++    'gxfp5120',
+ ]
+ 
+ if have_spi
+@@ -211,6 +212,7 @@
+     'aes4000' : [ 'aeslib', 'aes3k' ],
+     'uru4000' : [ 'openssl' ],
+     'elanspi' : [ 'udev' ],
++    'gxfp5120' : [ 'openssl' ],
+     'virtual_image'          : [ 'virtual' ],
+     'virtual_device'         : [ 'virtual' ],
+     'virtual_device_storage' : [ 'virtual' ],

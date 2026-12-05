@@ -1,0 +1,19 @@
+# 设备密钥与用户数据（绝对不要提交）
+psk.bin
+psk_raw32.bin
+*.keylog
+
+# 指纹图像/模板/日志
+*.pgm
+*.png
+*.log
+*.bin
+
+# 构建/研究产物
+.research/
+_b/
+build/
+dist/*.tar.gz
+*.o
+*.so
+*.so.*
