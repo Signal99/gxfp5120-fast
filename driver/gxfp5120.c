@@ -197,9 +197,9 @@ capture_thread (GTask        *task,
   if (g_task_return_error_if_cancelled (task))
     goto out;
 
-  rc = job->dual
-         ? g5120_lib_capture_dual (psk_path (), pix_a, pix_b)
-         : (g5120_lib_capture (psk_path (), pix_a) == 0 ? 1 : -1);
+  /* 单帧路径也直接调用 capture_dual，保留 -5（keepalive retry）等返回码；
+   * 旧写法经 g5120_lib_capture 包装会把 -5 变成 -1，导致 identify 无法 retry。 */
+  rc = g5120_lib_capture_dual (psk_path (), pix_a, job->dual ? pix_b : NULL);
   if (rc == -5 && job->verify)
     g_task_return_new_error (task, FP_DEVICE_RETRY, FP_DEVICE_RETRY_GENERAL,
                              "no touch within keepalive window");
@@ -252,6 +252,24 @@ dev_cancel (FpDevice *device)
 }
 
 /* ---- open / close / probe ------------------------------------------------ */
+
+static void
+dev_suspend (FpDevice *device)
+{
+  /* 取消正在进行的采集；libfprint 会据此取消当前动作。设备状态在 resume 时重建。 */
+  g5120_lib_cancel ();
+  fpi_device_suspend_complete (device,
+                               fpi_device_error_new_msg (FP_DEVICE_ERROR_NOT_SUPPORTED,
+                                                         "suspend cancels the current action; session is re-initialised on resume"));
+}
+
+static void
+dev_resume (FpDevice *device)
+{
+  g5120_lib_session_invalidate ();
+
+  fpi_device_resume_complete (device, NULL);
+}
 
 static void
 dev_probe (FpDevice *device)
@@ -314,7 +332,7 @@ dev_open (FpDevice *device)
                                                           spidev, chip, line, rc));
       return;
     }
-  /* A6+B1：打开时只做轻量预热（不握手），握手延后到采集，缩短 open 耗时 */
+  /* 打开时只做轻量预热（不握手、不发清理命令），避免触发 EC 重放风暴 */
   if (g5120_lib_warm_light () != 0)
     fp_warn ("EC did not answer the state query even after D5 recovery; captures may fail");
   fp_info ("opened %s (gpio %s line %d)", spidev, chip, line);
@@ -432,6 +450,8 @@ dev_enroll (FpDevice *device)
   g_clear_object (&self->print);
   self->print = g_object_ref (print);
 
+  /* 防 keepalive 全局值从 verify/identify 泄漏：注册不使用 keepalive */
+  g5120_lib_set_keepalive (0);
   start_capture (device, FALSE, FALSE, enroll_done, self);
 }
 
@@ -459,6 +479,10 @@ verify_done (GObject *source, GAsyncResult *result, gpointer user_data)
 
   if (frames == NULL)
     {
+      self->verify_keepalive = self->keepalive_retries;
+      self->fail_retries_left = self->fail_retries;
+      self->verify_ambiguous = FALSE;
+      g5120_lib_set_keepalive (0);
       fpi_device_verify_complete (device, g_steal_pointer (&error));
       return;
     }
@@ -487,6 +511,7 @@ verify_done (GObject *source, GAsyncResult *result, gpointer user_data)
       self->verify_ambiguous = FALSE;
       self->verify_keepalive = self->keepalive_retries;
       self->fail_retries_left = self->fail_retries;
+      g5120_lib_set_keepalive (0);
       fpi_device_verify_report (device, FPI_MATCH_SUCCESS, print, NULL);
       fpi_device_verify_complete (device, NULL);
       return;
@@ -519,6 +544,9 @@ verify_done (GObject *source, GAsyncResult *result, gpointer user_data)
     }
 
   self->verify_ambiguous = FALSE;
+  self->verify_keepalive = self->keepalive_retries;
+  self->fail_retries_left = self->fail_retries;
+  g5120_lib_set_keepalive (0);
   fpi_device_verify_report (device, FPI_MATCH_FAIL, NULL, NULL);
   fpi_device_verify_complete (device, NULL);
 }
@@ -527,17 +555,35 @@ static void
 identify_done (GObject *source, GAsyncResult *result, gpointer user_data)
 {
   FpDevice *device = FP_DEVICE (source);
+  FpiDeviceGxfp5120 *self = FPI_DEVICE_GXFP5120 (device);
   g_autoptr(GError) error = NULL;
   g_autoptr(CapturedFrames) frames = g_task_propagate_pointer (G_TASK (result), &error);
   GPtrArray *prints = NULL;
   FpPrint *match = NULL;
   int best = -1;
 
+  fpi_device_report_finger_status (device, FP_FINGER_STATUS_NONE);
+
+  if (error != NULL && error->domain == FP_DEVICE_RETRY)
+    {
+      /* keepalive：让 fprintd 在同一 identify 动作内重启。
+       * 注意：不重置 verify_keepalive —— 由 setup_keepalive 递减，用尽后转长等待；
+       * 若在此重置，会变成无限 keepalive 重试。 */
+      fpi_device_identify_report (device, NULL, NULL, g_steal_pointer (&error));
+      fpi_device_identify_complete (device, NULL);
+      return;
+    }
+
   if (frames == NULL)
     {
+      self->verify_keepalive = self->keepalive_retries;
+      self->verify_ambiguous = FALSE;
+      g5120_lib_set_keepalive (0);
       fpi_device_identify_complete (device, g_steal_pointer (&error));
       return;
     }
+  self->verify_keepalive = self->keepalive_retries;
+  self->fail_retries_left = self->fail_retries;
 
   fpi_device_get_identify_data (device, &prints);
   for (guint i = 0; prints && i < prints->len; i++)
@@ -545,6 +591,12 @@ identify_done (GObject *source, GAsyncResult *result, gpointer user_data)
       FpPrint *print = g_ptr_array_index (prints, i);
       int score = score_probe_print (frames->a, print);
 
+      if (frames->b != NULL)
+        {
+          int score_b = score_probe_print (frames->b, print);
+          if (score_b > score)
+            score = score_b;
+        }
       if (score > best)
         {
           best = score;
@@ -554,21 +606,62 @@ identify_done (GObject *source, GAsyncResult *result, gpointer user_data)
   fp_info ("identify: best NCC %d", best);
   /* libfprint requires exactly one report per identify, including "no match". */
   if (best >= GXFP5120_MATCH_THRESHOLD)
-    fpi_device_identify_report (device, match, NULL, NULL);
+    {
+      self->verify_ambiguous = FALSE;
+      g5120_lib_set_keepalive (0);
+      fpi_device_identify_report (device, match, NULL, NULL);
+    }
+  else if (best >= GXFP5120_AMBIGUOUS_MIN && !self->verify_ambiguous)
+    {
+      /* 60-69 模糊区：与 verify 一致，让 fprintd 在同一 identify 动作内自动再扫一次 */
+      self->verify_ambiguous = TRUE;
+      fpi_device_identify_report (device, NULL, NULL,
+                                  fpi_device_retry_new_msg (FP_DEVICE_RETRY_GENERAL,
+                                                            "Fingerprint score %d is borderline; please scan again",
+                                                            best));
+    }
   else
-    fpi_device_identify_report (device, NULL, NULL, NULL);
+    {
+      self->verify_ambiguous = FALSE;
+      g5120_lib_set_keepalive (0);
+      fpi_device_identify_report (device, NULL, NULL, NULL);
+    }
   fpi_device_identify_complete (device, NULL);
+}
+
+static void
+setup_keepalive (FpDevice *device, FpiDeviceGxfp5120 *self)
+{
+  const char *ka = g_getenv ("GXFP5120_KEEPALIVE");
+
+  if (ka != NULL && ka[0] == '0')
+    g5120_lib_set_keepalive (0);
+  else if (self->verify_keepalive > 0)
+    {
+      /* 验证/识别开始后若长时间未触摸，返回 retry 让 fprintd 在同一动作内
+       * 重启，避免客户端在 ~1s 时误判并取消，或长时间挂起。 */
+      g5120_lib_set_keepalive (self->keepalive_ms > 0 ? self->keepalive_ms : 800);
+      self->verify_keepalive--;
+    }
+  else
+    g5120_lib_set_keepalive (0);
+
+  fpi_device_report_finger_status (device, FP_FINGER_STATUS_NEEDED);
 }
 
 static void
 dev_verify (FpDevice *device)
 {
-  start_capture (device, TRUE, TRUE, verify_done, FPI_DEVICE_GXFP5120 (device));
+  FpiDeviceGxfp5120 *self = FPI_DEVICE_GXFP5120 (device);
+
+  setup_keepalive (device, self);
+  start_capture (device, TRUE, TRUE, verify_done, self);
 }
 
 static void
 dev_identify (FpDevice *device)
 {
+  FpiDeviceGxfp5120 *self = FPI_DEVICE_GXFP5120 (device);
   GPtrArray *prints = NULL;
 
   /* fprintd runs an identify before enrolment as a duplicate check. With an
@@ -582,7 +675,9 @@ dev_identify (FpDevice *device)
       fpi_device_identify_complete (device, NULL);
       return;
     }
-  start_capture (device, FALSE, FALSE, identify_done, FPI_DEVICE_GXFP5120 (device));
+
+  setup_keepalive (device, self);
+  start_capture (device, TRUE, TRUE, identify_done, self);
 }
 
 /* ---- class --------------------------------------------------------------- */
@@ -632,6 +727,8 @@ fpi_device_gxfp5120_class_init (FpiDeviceGxfp5120Class *klass)
   dev_class->verify = dev_verify;
   dev_class->identify = dev_identify;
   dev_class->cancel = dev_cancel;
+  dev_class->suspend = dev_suspend;
+  dev_class->resume = dev_resume;
 
   fpi_device_class_auto_initialize_features (dev_class);
 

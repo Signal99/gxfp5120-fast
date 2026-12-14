@@ -304,10 +304,32 @@ static int poll_fallback;
 static uint8_t *out_pix_ptr;
 static volatile int lib_cancelled;  /* set by the driver on fprintd cancel */
 static int g_session_warm;              /* TLS 会话已建立（跨 open/close 保留） */
+static long g_last_frame_ms;           /* 上一次成功取到帧的时间（抬手门控） */
 static int g_keepalive_ms;              /* >0: 等待手指超时后返回 -5（让 fprintd 重启验证） */
+static double g_last_boot_off = -1.0;    /* CLOCK_BOOTTIME - CLOCK_MONOTONIC 基线（睡眠期间会增大） */
+
+static double boottime_s(void) {
+    struct timespec ts;
+    clock_gettime (CLOCK_BOOTTIME, &ts);
+    return ts.tv_sec + ts.tv_nsec / 1e9;
+}
+/* 系统睡眠会使 BOOTTIME 与 MONOTONIC 的偏移增大；返回 1 表示检测到 resume。 */
+static int consume_suspend_gap(void) {
+    double off = boottime_s () - now_s ();
+    int slept = (g_last_boot_off >= 0.0 && off - g_last_boot_off > 1.0);
+    g_last_boot_off = off;
+    return slept;
+}
+
 static int g_touch_timeout_s;           /* 长等待秒数（0=60s 默认） */
 static int session_warm_get(void) { return __atomic_load_n (&g_session_warm, __ATOMIC_RELAXED); }
 static void session_warm_set(int v) { __atomic_store_n (&g_session_warm, v, __ATOMIC_RELAXED); }
+
+void g5120_lib_session_invalidate(void) {
+    session_warm_set (0);
+    g_last_boot_off = -1.0;
+    g_last_frame_ms = 0;
+}
 static double poll_until;  // poll only for a short window after a write
 
 static void write_frame(const uint8_t *pack, size_t n) {
@@ -1140,6 +1162,7 @@ arm_done:
         return 1;
     }
     long t_frame = now_ms();
+    g_last_frame_ms = t_frame;
     fprintf(stderr, "timing: arm=%ldms event=%ldms req=%ldms frame=%ldms "
                     "(touch->frame %ldms, request->frame %ldms)\n",
             t_arm - t_start, t_event - t_start, t_req - t_start, t_frame - t_start,
@@ -1538,6 +1561,38 @@ static int ec_tls_up(void) {
  * 快速路径辅助：解除武装 / 排空（fast-v14）
  * 历史 cprobe --fast 原型曾实测 touch->frame 从 ~3020ms 降到 ~758ms。
  * ========================================================================= */
+static void fast_disarm(void);
+
+static void wait_for_finger_lift(void) {
+    /* 客户端可能在手指未抬起时立即重试；先证实 EC 不再报告手指事件再武装。
+     * 总预算 1.5 秒（客户端约 3-6s 后取消，门控必须显著短于此），
+     * 最多 4 轮，每轮 arm + 200ms 观察 + disarm。 */
+    double deadline = now_s () + 1.5;
+    for (int i = 0; i < 4 && !lib_cancelled && now_s () < deadline; i++) {
+        uint8_t msg[256];
+        size_t n = sizeof(msg);
+        send_arm (CMD_FDT_DOWN, vendor_down_thr, (uint16_t)(now_s() * 1000));
+        int r = read_message (CMD_FDT_DOWN, 10, 20, msg, &n, now_s () + 0.2);
+        fast_disarm ();
+        if (r <= 0) {
+            vlog ("lift gate: finger absent, proceed\n");
+            return;
+        }
+        usleep (150000);
+    }
+    vlog ("lift gate: budget exhausted, proceeding anyway\n");
+}
+
+static void maybe_lift_gate(void) {
+    if (lib_cancelled) return;
+    if (g_last_frame_ms > 0 && now_ms () - g_last_frame_ms < 2000) {
+        fprintf (stderr, "fast: recent frame; waiting for finger lift before re-arming\n");
+        wait_for_finger_lift ();
+        /* 门控的 arm/disarm ACK 会留在 EC 重放缓冲里，先排空再发 d4 */
+        drain_until_quiet (24, 200);
+    }
+}
+
 static void fast_disarm(void) {
     if (lib_cancelled) return;
     poll_fallback = 1;
@@ -1559,9 +1614,17 @@ static int capture_fast_impl(uint8_t *pix_a, uint8_t *pix_b) {
     now = now_s();
     send_cmd(CMD_TLS_UP, (const uint8_t[]){0x00, 0x00}, 2);
     if (wait_ack(CMD_TLS_UP, now + 2.0) <= 0) {
-        fprintf(stderr, "fast: no ack for 0xd4\n");
-        fast_disarm();
-        return 0;
+        /* v28: d4 ACK 未到——多半是入口 60ms 探测漏掉的暂停积压（实测重放
+         * 可在间歇 >60ms 后继续）。深排后重发一次，避免整个动作被重放流
+         * 淹没报废（客户端每次 identify 仅约 3 次机会，丢一次很贵）。 */
+        drain_until_quiet(64, 200);
+        now = now_s();
+        send_cmd(CMD_TLS_UP, (const uint8_t[]){0x00, 0x00}, 2);
+        if (wait_ack(CMD_TLS_UP, now + 1.5) <= 0) {
+            fprintf(stderr, "fast: no ack for 0xd4\n");
+            fast_disarm();
+            return 0;
+        }
     }
 
     int accepted = 0;
@@ -1596,6 +1659,9 @@ static int capture_fast_impl(uint8_t *pix_a, uint8_t *pix_b) {
             if (ka_ms > 0) {
                 fprintf(stderr, "fast: no touch within %dms; returning retry to keep session fresh\n", ka_ms);
                 fast_disarm();
+                /* v25: 排空重放积压，让 fprintd 重启后的 d4 立即可达
+                 *（实测每轮 disarm 的 ACK 会累积，最终淹没下一次 d4）。 */
+                drain_until_quiet(32, 200);
                 return -5;
             }
             fprintf(stderr, "fast: no finger-down event\n");
@@ -1681,6 +1747,7 @@ static int capture_fast_impl(uint8_t *pix_a, uint8_t *pix_b) {
         return -4;
     }
     t_frame = now_ms();
+    g_last_frame_ms = t_frame;
     fprintf(stderr, "fast timing: arm=%ldms event=%ldms req=%ldms frame=%ldms "
                     "(touch->frame %ldms, request->frame %ldms)\n",
             t_arm - t_start, t_event - t_start, t_req - t_start, t_frame - t_start,
@@ -1737,6 +1804,14 @@ static int capture_fast_impl(uint8_t *pix_a, uint8_t *pix_b) {
     }
     send_arm(CMD_FDT_UP, up_thr, 0);
     wait_ack(CMD_FDT_UP, now_s() + 2.0);
+    /* v29: 采集结束后的排空改为"探测优先"——干净时省 ~0.34s 结果延迟；
+     * 有积压才深排（v25 的 200ms 安静阈值保留，防止提前退出残留）。 */
+    {
+        uint8_t probe[65536];
+        size_t pn = 0;
+        if (read_pack (probe, sizeof (probe), &pn, now_s () + 0.06) > 0)
+            drain_until_quiet (32, 200);
+    }
     return got_b ? 2 : 1;
 }
 
@@ -1760,8 +1835,25 @@ int g5120_lib_capture_dual(const char *psk_path, uint8_t *pix_a, uint8_t *pix_b)
     const char *mode = getenv("GXFP5120_FAST");
     int fast = !(mode && mode[0] == '0');
 
+    /* 若刚经历系统睡眠：EC/TLS 会话可能已失效，先重建再采集 */
+    if (consume_suspend_gap ()) {
+        fprintf (stderr, "g5120: system resume detected; invalidating stale session (handshake on next capture)\n");
+        session_warm_set (0);
+    }
+
+    /* v27: 正式采集前先探测再深排。干净时仅 ~60ms 开销（提示尽早出现，
+     * 客户端每次 identify 预算仅约 3-4s）；探测到积压才深排（安静 200ms，
+     * EC 重放间隔约 100ms，更短阈值会在间歇处提前退出）。 */
+    {
+        uint8_t probe[65536];
+        size_t pn = 0;
+        if (read_pack (probe, sizeof (probe), &pn, now_s () + 0.06) > 0)
+            drain_until_quiet (64, 200);
+    }
+
     if (fast) {
         if (!session_warm_get () && do_handshake(psk_path) != 0) return -1;
+        maybe_lift_gate ();
         int rc = capture_fast_impl(pix_a, pix_b);
         if (rc > 0) {
             fprintf(stderr, "capture(fast%s): %ld ms\n", rc > 1 ? ", dual" : "", now_ms() - t0);
@@ -1771,6 +1863,12 @@ int g5120_lib_capture_dual(const char *psk_path, uint8_t *pix_a, uint8_t *pix_b)
             /* 用户未触摸 / 已取消：不回退、不重试（避免二次提示或白等 60 秒） */
             fprintf(stderr, "capture(fast): %s; not retrying\n",
                     rc == -3 ? "cancelled" : "no touch");
+            if (rc == -3) {
+                /* v27: 取消时排空——被取消的尝试会残留 ~16 包积压，把客户端
+                 * 立即重启的下一次验证的提示推迟到其 ~3-4s 预算边缘。
+                 * 在此清理，让下一次验证 ~1s 内出提示。 */
+                drain_until_quiet (32, 200);
+            }
             return -1;
         }
         if (rc == -4) {
@@ -1793,8 +1891,10 @@ int g5120_lib_capture_dual(const char *psk_path, uint8_t *pix_a, uint8_t *pix_b)
         if (rc == -5) return -5;
         if (rc != 0) return -1;   /* -2/-3/-4：不再回退 */
         fprintf(stderr, "capture(fast): retry failed; falling back to stable path\n");
+        maybe_lift_gate ();
     } else {
         if (do_handshake(psk_path) != 0) return -1;
+        maybe_lift_gate ();
     }
 
     out_pix_ptr = pix_a;

@@ -1,6 +1,6 @@
 #!/bin/bash
 # ============================================================================
-# 方案二（fast-v14 / v0.14）：卸载 gxfp5120 驱动集成并恢复发行版 libfprint
+# 方案二（fast-v30 / v0.30）：卸载 gxfp5120 驱动集成并恢复发行版 libfprint
 #
 # 用法（需要 root）：
 #     pkexec /bin/bash ./uninstall-driver.sh            # 保留 /etc/gxfp5120
@@ -19,7 +19,7 @@ LIB=/usr/lib/x86_64-linux-gnu/libfprint-2.so.2.0.0
 BACKUP=/var/backups/libfprint-2.so.2.0.0.distro-backup
 
 [ "$(id -u)" -eq 0 ] || { echo "需要 root：pkexec /bin/bash $0"; exit 1; }
-echo "方案二（fast-v14 / v0.14）卸载程序"
+echo "方案二（fast-v30 / v0.30）卸载程序"
 
 if [ -f "$BACKUP" ]; then
   install -m 0755 "$BACKUP" "$LIB"

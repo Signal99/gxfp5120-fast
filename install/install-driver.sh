@@ -1,6 +1,6 @@
 #!/bin/bash
 # ============================================================================
-# 方案二（fast-v14 / v0.14）：Goodix GXFP5120（ITE EC + spidev）libfprint 驱动安装脚本
+# 方案二（fast-v30 / v0.30）：Goodix GXFP5120（ITE EC + spidev）libfprint 驱动安装脚本
 # 公开版：不内置 PSK，需通过 --psk <路径> 提供，或预先放到 /etc/gxfp5120/psk.bin
 #
 # 适用系统：Deepin 25（fprintd 1.94.5 / libfprint 1.94.9 / OpenSSL 3.x / x86_64）
@@ -35,7 +35,7 @@ BACKUP=/var/backups/libfprint-2.so.2.0.0.distro-backup
 PKSDST=/etc/gxfp5120/psk.bin
 
 # 安装包中 libfprint 的固定校验值（防止文件损坏/被替换）
-EXPECT_SHA256="4a18622aab25b26b03f9d3ba1b4970525d513d4e208422511a6c528bd25b4717"
+EXPECT_SHA256="c4dfb3bce2f468c0d6be32e5f190ef9196384f42640660fcae1f2dad1399a5d1"
 
 DRY_RUN=0
 PSK_USER=""
@@ -56,7 +56,7 @@ elif [ ! -s "$PSK" ]; then
 fi
 
 log() { echo "[$(date +%H:%M:%S)] $*"; }
-log "方案二（fast-v14 / v0.14）安装程序"
+log "方案二（fast-v30 / v0.30）安装程序"
 fail() { echo "错误：$*" >&2; exit 1; }
 
 [ "$(id -u)" -eq 0 ] || fail "需要 root：pkexec /bin/bash $0"

@@ -18,6 +18,7 @@ int  g5120_lib_capture_dual (const char *psk_path, uint8_t *pix_a, uint8_t *pix_
 int  g5120_lib_health (void);
 int  g5120_lib_warm (const char *psk_path);
 int  g5120_lib_warm_light (void);
+void g5120_lib_session_invalidate (void);
 void g5120_lib_set_keepalive (int ms);
 void g5120_lib_set_touch_timeout (int seconds);
 /* Aborts an in-flight capture from another thread (fprintd cancel). */
